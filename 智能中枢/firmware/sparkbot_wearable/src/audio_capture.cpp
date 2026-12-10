@@ -2247,6 +2247,26 @@ bool g_wake_udp_ok = false;
 unsigned long g_last_cue_ms = 0;  // 播放冷却：UDP 推送与 bit0 标志互斥防双响
 unsigned int consecutive_post_failures = 0;  // 连续推流失败计数（快速重试策略用）
 
+// 屏幕待机（2026-12-10 用户要求）：唤醒之前屏幕熄灭（GPIO46 低 = 背光+功放
+// 都断电），麦克风照常推流——唤醒词靠中枢 KWS 从推流里识别，麦克风不能真
+// 待机。唤醒命中瞬间先亮屏（功放随之通电）再播「在」，随后字幕动静维持
+// 亮屏，45 秒无动静自动熄屏回待机。
+bool g_live_screen_on = false;
+unsigned long g_last_screen_activity_ms = 0;
+constexpr unsigned long kLiveIdleScreenOffMs = 45000;
+
+void live_screen_power(bool on) {
+  if (on == g_live_screen_on) {
+    return;
+  }
+  screen_bus::set_backlight(on);
+  g_live_screen_on = on;
+  if (on) {
+    g_last_screen_activity_ms = millis();
+  }
+  Serial.printf("[LIVE] screen %s\n", on ? "ON" : "OFF (standby)");
+}
+
 bool live_stream_reset() {
   WiFiClient client;
   HTTPClient http;
@@ -2398,6 +2418,13 @@ bool live_fetch_stream_frame() {
   const uint8_t flags = live_frame_buffer[0];
   g_live_frame_flags = flags;
   const uint8_t count = live_frame_buffer[1];
+  if ((flags & 0x04) && count > 0) {
+    // bit2 = 唤醒窗口内（中枢近 45s 命中过「贾维斯」）：真人说话中，亮屏。
+    // 背景噪音的幻听字幕不带 bit2，不会乱点亮待机的屏幕。
+    live_screen_power(true);
+  } else if (flags & 0x04) {
+    g_last_screen_activity_ms = millis();  // 窗口内无人说话也保持亮屏计时刷新
+  }
   size_t offset = 2;
   for (uint8_t index = 0; index < count && offset + 1 + 7200UL <= received;
        ++index) {
@@ -2421,28 +2448,33 @@ bool live_fetch_stream_frame() {
             millis() - g_last_cue_ms > 3000) {
           g_last_cue_ms = millis();
           Serial.println("[LIVE] wake push received (UDP)");
+          live_screen_power(true);  // 先亮屏通电功放，再出「在」（GPIO46 共用）
+          delay(15);
           play_zai_cue();
         }
       }
     }
     if ((flags & 0x01) && millis() - g_last_cue_ms > 3000) {
       g_last_cue_ms = millis();
+      live_screen_power(true);  // 先亮屏通电功放，再出「在」
+      delay(15);
       play_zai_cue();
     }
   }
   return true;
 }
 
-// 实时字幕态（常驻）：免唤醒、屏幕常亮。说「退下/清屏」中枢清字幕继续。
+// 实时字幕态：屏幕默认熄灭（待机），唤醒命中才亮屏出字幕。
+// 麦克风全程推流——唤醒词由中枢 KWS 从推流识别，熄屏不影响收音。
 // 只有串口打断才返回。
 bool run_live_transcription() {
   face::suspend();  // 表情撤掉：屏幕全程交给转写文字
   if (!face::ready()) {
     face::begin();
   }
-  screen_bus::set_backlight(true);
   screen_bus::tft().fillScreen(0x0841);  // 与中枢帧背景同色（8,14,32）
-  Serial.println("[LIVE] streaming subtitle mode; say 退下/清屏 to clear");
+  live_screen_power(false);  // 上电待机：熄屏等唤醒（2026-12-10 用户要求）
+  Serial.println("[LIVE] streaming subtitle mode; screen off until wake");
   // WiFi + UDP 广播发现中枢（Mac IP 漂移免疫：连不上时每轮自动重新发现）
   connect_wifi_for_upload();
   discover_hub_via_udp();
@@ -2479,6 +2511,8 @@ bool run_live_transcription() {
             millis() - g_last_cue_ms > 3000) {
           g_last_cue_ms = millis();
           Serial.println("[LIVE] wake push received (UDP, post-capture)");
+          live_screen_power(true);  // 先亮屏通电功放，再出「在」
+          delay(15);
           play_zai_cue();
         }
       }
@@ -2513,10 +2547,20 @@ bool run_live_transcription() {
     if (g_live_frame_flags & 0x02) {
       g_live_frame_flags = 0;
       Serial.println("[LIVE] wake accepted (near-field); switching to conversation");
+      live_screen_power(true);
       play_wakeup_audio();
       return true;  // run_voice_conversation 收到后进 converse_with_face
     }
     g_live_frame_flags = 0;
+    // ⑤ 待机熄屏（2026-12-10）：亮屏状态下 45 秒不在唤醒窗口（中枢 bit2，
+    // 即近 45s 没命中过「贾维斯」）就熄屏省电，麦克风照常推流等下一次唤醒。
+    if (g_live_frame_flags & 0x04) {
+      g_last_screen_activity_ms = millis();
+    }
+    if (g_live_screen_on &&
+        millis() - g_last_screen_activity_ms > kLiveIdleScreenOffMs) {
+      live_screen_power(false);
+    }
   }
 }
 
