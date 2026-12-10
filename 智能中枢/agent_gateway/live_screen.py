@@ -29,7 +29,18 @@ _MAX_WIDTH = FRAME_WIDTH  # 顶格 16 个字
 # 合计正好 15px。基线定在 行顶+13，墨迹不偏不倚落进自己的 15px 行格，
 # 上下行零重叠（默认 ascender 锚点会溢出 7px，行行粘连）。
 _BASELINE_OFFSET = 13
-_SEGMENTS_KEEP = _ROWS * 6  # 缓冲最多存 6 屏的段
+
+# 顶部状态栏（2026-12-10）：占最上面 2 行（30px），字幕区从第 3 行开始。
+# 状态栏左边是 Bot 名 + 在线状态点，右边是 SW Bot 余额。字幕行槽按
+# SUBTITLE_ROWS=14 行回卷（行位换算 + _HEADER_ROWS 由 render_rows 内部完成）。
+_HEADER_ROWS = 2
+_HEADER_HEIGHT = _HEADER_ROWS * _LINE_HEIGHT  # 30px
+SUBTITLE_ROWS = _ROWS - _HEADER_ROWS          # 14
+_HEADER_BG = (16, 30, 66)
+_HEADER_LINE = (70, 120, 230)
+_STATUS_ONLINE = (90, 220, 130)
+_STATUS_OFFLINE = (220, 90, 90)
+_BALANCE_COLOR = (240, 200, 90)
 
 # 用户目录的 Noto Sans SC 优先（现代黑体），退回系统 STHeiti
 _FONT_CANDIDATES = (
@@ -83,17 +94,40 @@ def render_rows(
     row_texts: List[Optional[str]],
     highlight_row: Optional[int] = None,
     note: Optional[str] = None,
+    header: Optional[Tuple[str, Optional[str]]] = None,
 ) -> bytes:
-    """固定行槽渲染：16 个行槽各自的文本 → 240x240 RGB565 大端字节串。
+    """固定行槽渲染：字幕 14 个行槽 + 顶部状态栏 → 240x240 RGB565 大端字节串。
 
-    row_texts[r] 为 None 表示该行空。行位由调用方维护（每句钉在固定行，
-    精转原地改写，不做全局重排）——这是「说满回卷、句子不搬家」的关键。
+    row_texts[r] 为 None 表示该行空（r 是字幕区行号 0..13，渲染时整体
+    下移到状态栏之下）。行位由调用方维护（每句钉在固定行，精转原地改写，
+    不做全局重排）——这是「说满回卷、句子不搬家」的关键。
     highlight_row 高亮最新内容所在行。
+    header: (左侧文本, 右侧余额文本或 None)；None 表示不画状态栏（兼容旧调用）。
     """
     image = Image.new("RGB", (FRAME_WIDTH, FRAME_HEIGHT), _BG)
     draw = ImageDraw.Draw(image)
     font = _get_font(_FONT_SIZE)
 
+    if header is not None:
+        left_text, balance_text = header
+        draw.rectangle((0, 0, FRAME_WIDTH, _HEADER_HEIGHT - 1), fill=_HEADER_BG)
+        draw.line((0, _HEADER_HEIGHT - 1, FRAME_WIDTH, _HEADER_HEIGHT - 1), fill=_HEADER_LINE)
+        hfont = _get_font(12)
+        hbase = _HEADER_HEIGHT - 4  # 12px 字基线：墨迹高约 11px，留 4px 底距
+        # 在线状态点：绿色圆点
+        dot_x = 4
+        draw.ellipse((dot_x, hbase - 8, dot_x + 7, hbase - 1), fill=_STATUS_ONLINE)
+        draw.text((dot_x + 11, hbase), left_text, font=hfont, fill=_TEXT_BRIGHT, anchor="ls")
+        if balance_text:
+            draw.text(
+                (FRAME_WIDTH - 4, hbase),
+                balance_text,
+                font=hfont,
+                fill=_BALANCE_COLOR,
+                anchor="rs",
+            )
+
+    row_base = _HEADER_ROWS if header is not None else 0
     newest_row = -1
     if row_texts:
         occupied = [r for r, t in enumerate(row_texts) if t]
@@ -104,14 +138,20 @@ def render_rows(
             continue
         color = _TEXT_BRIGHT if row == newest_row else _TEXT_DIM
         draw.text(
-            (0, row * _LINE_HEIGHT + _BASELINE_OFFSET),
+            (0, (row + row_base) * _LINE_HEIGHT + _BASELINE_OFFSET),
             text,
             font=font,
             fill=color,
             anchor="ls",
         )
     if newest_row < 0 and note:
-        draw.text((0, _BASELINE_OFFSET), note, font=font, fill=_NOTE_COLOR, anchor="ls")
+        draw.text(
+            (0, row_base * _LINE_HEIGHT + _BASELINE_OFFSET),
+            note,
+            font=font,
+            fill=_NOTE_COLOR,
+            anchor="ls",
+        )
 
     # RGB888 → RGB565 大端
     raw = image.convert("RGB").tobytes()

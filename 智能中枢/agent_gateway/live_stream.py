@@ -12,6 +12,7 @@
 """
 
 import math
+import os
 import struct
 import threading
 import time
@@ -126,7 +127,7 @@ def _new_stream(device_id: str) -> None:
             "slots": [],       # 与 utterances 对齐：{"start": 起始行, "count": 行数}
             # 固定行槽（2026-11-12）：16 行各自钉住内容，句子定稿/精转只原地
             # 改写自己的行，不做全局重排——修「每说完一句屏幕就清空重排」。
-            "rows": [None] * 16,
+            "rows": [None] * live_screen.SUBTITLE_ROWS,
             "next_row": 0,
             "partial": "",
             "utterance_pcm": bytearray(),
@@ -147,7 +148,7 @@ def _write_rows(session: dict, start_row: int, pieces: List[str]) -> int:
     """把折行段写进行槽（回卷覆盖旧行），返回占用的行数。"""
     rows: List[Optional[str]] = session["rows"]
     for offset, piece in enumerate(pieces):
-        rows[(start_row + offset) % 16] = piece
+        rows[(start_row + offset) % live_screen.SUBTITLE_ROWS] = piece
     return len(pieces)
 
 
@@ -436,7 +437,7 @@ def _finalize_utterance(
         print(f"[{time.strftime('%H:%M:%S')}] [LIVE] 命中清屏指令", flush=True)
         session["utterances"] = []
         session["slots"] = []
-        session["rows"] = [None] * 16
+        session["rows"] = [None] * live_screen.SUBTITLE_ROWS
         session["next_row"] = 0
         return
 
@@ -448,8 +449,8 @@ def _finalize_utterance(
         # 时，清空整页从第 0 行重开——不再挤成一团乱麻。
         pieces = wrap_text(partial)
         start_row = session["next_row"]
-        if start_row + len(pieces) > 16:
-            session["rows"] = [None] * 16
+        if start_row + len(pieces) > live_screen.SUBTITLE_ROWS:
+            session["rows"] = [None] * live_screen.SUBTITLE_ROWS
             session["slots"] = []
             session["utterances"] = []
             session["next_row"] = 0
@@ -458,7 +459,7 @@ def _finalize_utterance(
             print(f"[{time.strftime('%H:%M:%S')}] [LIVE] 屏幕已满，自动清屏重开", flush=True)
         count = _write_rows(session, start_row, pieces)
         session["slots"].append({"start": start_row, "count": count})
-        session["next_row"] = (start_row + count) % 16
+        session["next_row"] = (start_row + count) % live_screen.SUBTITLE_ROWS
 
     # 尾部 1.2s 重喂（见上注释）：救回卡在重置窗口里的下一句开头
     tail = pcm[-int(_PCM_RATE * 1.2) * 2:]
@@ -592,7 +593,7 @@ def _rewrite_rows(session: dict, index: int, new_text: str) -> None:
     slot = slots[index]
     rows: List[Optional[str]] = session["rows"]
     for offset in range(slot["count"]):
-        rows[(slot["start"] + offset) % 16] = None
+        rows[(slot["start"] + offset) % live_screen.SUBTITLE_ROWS] = None
     slot["count"] = _write_rows(session, slot["start"], wrap_text(new_text))
 
 
@@ -671,7 +672,7 @@ def current_frame(device_id: str) -> bytes:
     with _lock:
         session = _sessions.get(device_id)
         if session is None:
-            return render_rows([None] * 16, note="说话吧…")
+            return render_rows([None] * live_screen.SUBTITLE_ROWS, note="说话吧…", header=_screen_header())
         session["last_active"] = time.time()
         rows: List[Optional[str]] = list(session["rows"])
         next_row: int = session["next_row"]
@@ -686,7 +687,7 @@ def current_frame(device_id: str) -> bytes:
         # 正在说的话写到下一空行起（只影响渲染，不动行槽；定稿时才落槽）
         pieces = wrap_text(partial)
         for offset, piece in enumerate(pieces):
-            row = (next_row + offset) % 16
+            row = (next_row + offset) % live_screen.SUBTITLE_ROWS
             rows[row] = piece
             highlight = row
     else:
@@ -695,8 +696,74 @@ def current_frame(device_id: str) -> bytes:
             highlight = occupied[-1]
 
     if any(text for text in rows):
-        return render_rows(rows, highlight_row=highlight)
-    return render_rows([None] * 16, note="说话吧…")
+        return render_rows(rows, highlight_row=highlight, header=_screen_header())
+    return render_rows([None] * live_screen.SUBTITLE_ROWS, note="说话吧…", header=_screen_header())
+
+
+# ---------------- 顶部状态栏：Bot 名 + SW Bot 余额 ----------------
+
+_SWBOT_UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36"
+)
+_BALANCE_TTL = 300.0  # 余额 5 分钟刷一次，够用且不打扰 sw-bot
+_balance_cache: Dict[str, object] = {"value": None, "ts": 0.0}
+
+
+def _fetch_swbot_balance() -> Optional[str]:
+    """读 SW Bot 余额（/api/account/finance），返回如「167.3点」；失败返回 None。
+
+    会话靠 ~/.sparkbot/swbot_cookies.txt 里的登录 cookie（短信登录的产物，
+    无密码账号只能这样保活）。余额单位是微点（1e-6 点），换算成一位小数。
+    """
+    import json as _json
+    import urllib.request
+
+    base = (os.environ.get("SWBOT_BASE_URL") or "https://swbot.aievoai.com").rstrip("/")
+    cookie_path = Path.home() / ".sparkbot/swbot_cookies.txt"
+    cookie_value = None
+    try:
+        for line in cookie_path.read_text().splitlines():
+            if line.startswith("#HttpOnly_"):
+                line = line[len("#HttpOnly_"):]
+            parts = line.split("\t")
+            if len(parts) >= 7 and parts[5] == "sw_bot_login":
+                cookie_value = parts[6]
+    except OSError:
+        return None
+    if not cookie_value:
+        return None
+    try:
+        request = urllib.request.Request(
+            f"{base}/api/account/finance",
+            headers={
+                "Cookie": f"sw_bot_login={cookie_value}",
+                "User-Agent": _SWBOT_UA,
+            },
+        )
+        with urllib.request.urlopen(request, timeout=8) as response:
+            data = _json.loads(response.read().decode("utf-8") or "{}")
+        micro = int(data.get("balance") or 0)
+        if micro <= 0 and data.get("available") is not None:
+            micro = int(float(data["available"]))
+        points = micro / 1_000_000
+        if points >= 100:
+            return f"{points:.0f}点"
+        return f"{points:.1f}点"
+    except Exception:  # noqa: BLE001 - 余额拉不到绝不能影响字幕主链路
+        return None
+
+
+def _screen_header() -> Tuple[str, Optional[str]]:
+    """状态栏内容：(Bot 名+在线点, 余额文本)。余额走 5 分钟缓存。"""
+    bot_name = os.environ.get("SWBOT_BOT") or "桌宠"
+    now = time.time()
+    if now - float(_balance_cache["ts"]) > _BALANCE_TTL:
+        balance = _fetch_swbot_balance()
+        _balance_cache["value"] = balance
+        _balance_cache["ts"] = now
+    balance = _balance_cache["value"]  # type: ignore[assignment]
+    return (bot_name, balance if balance else "余额--")
 
 
 _ROW_HEIGHT = live_screen._LINE_HEIGHT  # 15px
