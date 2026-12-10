@@ -746,10 +746,12 @@ def _fetch_swbot_balance() -> Optional[str]:
         micro = int(data.get("balance") or 0)
         if micro <= 0 and data.get("available") is not None:
             micro = int(float(data["available"]))
-        points = micro / 1_000_000
-        if points >= 100:
-            return f"{points:.0f}点"
-        return f"{points:.1f}点"
+        # 单位对齐客户端（2026-12-10 实测）：接口微单位是 1e-4 积分，
+        # 167307700 → 客户端显示 16730.77 积分（1e-6 算法会少算 100 倍）
+        points = micro / 10_000
+        if points >= 1000:
+            return f"{points:.0f}分"
+        return f"{points:.1f}分"
     except Exception:  # noqa: BLE001 - 余额拉不到绝不能影响字幕主链路
         return None
 
